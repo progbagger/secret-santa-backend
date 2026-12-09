@@ -1,6 +1,13 @@
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from uuid import UUID
+
+
+class GameState(StrEnum):
+    REGISTRATION_OPEN = "registration_open"
+    REGISTRATION_CLOSED = "registration_closed"
+    DRAWN = "drawn"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -9,6 +16,7 @@ class Game:
     organizer_user_id: int
     name: str
     description: str | None
+    state: GameState
     starts_at: datetime | None
     ends_at: datetime | None
     created_at: datetime

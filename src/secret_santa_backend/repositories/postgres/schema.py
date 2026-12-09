@@ -14,6 +14,8 @@ from sqlalchemy import (
     func,
 )
 
+from secret_santa_backend.entities.game import GameState
+
 metadata = MetaData()
 
 users = Table(
@@ -43,6 +45,7 @@ santa_games = Table(
     ),
     Column("name", String(120), nullable=False),
     Column("description", Text, nullable=True),
+    Column("state", String(19), nullable=False, server_default=GameState.REGISTRATION_OPEN.value),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("starts_at", DateTime(timezone=True)),
@@ -53,6 +56,7 @@ santa_games = Table(
     ),
     CheckConstraint("char_length(description) <= 2000", name="ck_santa_games_description_length"),
     CheckConstraint("ends_at > starts_at", name="ck_santa_games_schedule"),
+    CheckConstraint("state IN ('registration_open', 'registration_closed', 'drawn')", name="ck_santa_games_state"),
 )
 
 santa_game_participants = Table(

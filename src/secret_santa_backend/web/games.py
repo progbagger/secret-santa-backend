@@ -6,6 +6,7 @@ from fastapi import APIRouter, Path, Response, status
 from secret_santa_backend.entities.game import GameUpdate
 from secret_santa_backend.services import games
 from secret_santa_backend.web.entities.games import (
+    GameConflictResponse,
     GameCreateRequest,
     GameNotFoundResponse,
     GameParticipantResponse,
@@ -22,6 +23,10 @@ def create_game_router() -> APIRouter:
         prefix="/api/v1/users/{organizer_user_id}/games",
         responses={status.HTTP_404_NOT_FOUND: {"model": GameNotFoundResponse}},
     )
+    conflict_response = {
+        "model": GameConflictResponse,
+        "description": "Состояние игры не допускает операцию",
+    }
 
     @router.post("", operation_id="create_game", status_code=status.HTTP_201_CREATED, response_model=GameResponse)
     async def create_game(*, organizer_user_id: OrganizerId, payload: GameCreateRequest) -> GameResponse:
@@ -76,12 +81,50 @@ def create_game_router() -> APIRouter:
         game = await games.update_game(organizer_user_id=organizer_user_id, game_id=game_id, changes=changes)
         return GameResponse.model_validate(game)
 
-    @router.delete("/{game_id}", operation_id="delete_game", status_code=status.HTTP_204_NO_CONTENT)
+    @router.post(
+        "/{game_id}/registration/close",
+        operation_id="close_game_registration",
+        response_model=GameResponse,
+        responses={status.HTTP_409_CONFLICT: conflict_response},
+    )
+    async def close_registration(*, organizer_user_id: OrganizerId, game_id: UUID) -> GameResponse:
+        """Закрыть регистрацию игры и зафиксировать состав.
+
+        Повторное закрытие сохраняет updated_at. После жеребьёвки операция возвращает 409.
+        """
+        game = await games.set_registration_open(
+            organizer_user_id=organizer_user_id, game_id=game_id, registration_open=False
+        )
+        return GameResponse.model_validate(game)
+
+    @router.post(
+        "/{game_id}/registration/reopen",
+        operation_id="reopen_game_registration",
+        response_model=GameResponse,
+        responses={status.HTTP_409_CONFLICT: conflict_response},
+    )
+    async def reopen_registration(*, organizer_user_id: OrganizerId, game_id: UUID) -> GameResponse:
+        """Повторно открыть регистрацию игры до жеребьёвки.
+
+        Если регистрация уже открыта, updated_at сохраняется. После жеребьёвки операция возвращает 409.
+        """
+        game = await games.set_registration_open(
+            organizer_user_id=organizer_user_id, game_id=game_id, registration_open=True
+        )
+        return GameResponse.model_validate(game)
+
+    @router.delete(
+        "/{game_id}",
+        operation_id="delete_game",
+        status_code=status.HTTP_204_NO_CONTENT,
+        responses={status.HTTP_409_CONFLICT: conflict_response},
+    )
     async def delete_game(*, organizer_user_id: OrganizerId, game_id: UUID) -> Response:
         """Удалить игру организатора и вернуть 204 без тела ответа.
 
         Игра удаляется вместе с составом.
         Чужая, отсутствующая или уже удалённая игра возвращает 404.
+        После жеребьёвки операция возвращает 409.
         """
         await games.delete_game(organizer_user_id=organizer_user_id, game_id=game_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -95,12 +138,16 @@ def create_game_router() -> APIRouter:
         return [GameParticipantResponse(user_id=user_id) for user_id in user_ids]
 
     @router.put(
-        "/{game_id}/participants/{user_id}", operation_id="add_game_participant", status_code=status.HTTP_204_NO_CONTENT
+        "/{game_id}/participants/{user_id}",
+        operation_id="add_game_participant",
+        status_code=status.HTTP_204_NO_CONTENT,
+        responses={status.HTTP_409_CONFLICT: conflict_response},
     )
     async def add_participant(*, organizer_user_id: OrganizerId, game_id: UUID, user_id: ParticipantId) -> Response:
-        """Добавить зарегистрированного пользователя в состав игры.
+        """Добавить зарегистрированного пользователя в состав игры при открытом наборе.
 
         Повторное добавление возвращает 204. Неизвестный пользователь получает 404.
+        Когда регистрация закрыта, операция возвращает 409.
         """
         await games.add_participant(organizer_user_id=organizer_user_id, game_id=game_id, user_id=user_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -109,9 +156,13 @@ def create_game_router() -> APIRouter:
         "/{game_id}/participants/{user_id}",
         operation_id="remove_game_participant",
         status_code=status.HTTP_204_NO_CONTENT,
+        responses={status.HTTP_409_CONFLICT: conflict_response},
     )
     async def remove_participant(*, organizer_user_id: OrganizerId, game_id: UUID, user_id: ParticipantId) -> Response:
-        """Исключить пользователя из состава игры. Если он уже отсутствует, вернуть 204."""
+        """Исключить пользователя из состава игры при открытом наборе.
+
+        Если участник уже отсутствует, вернуть 204. Когда регистрация закрыта, вернуть 409.
+        """
         await games.remove_participant(organizer_user_id=organizer_user_id, game_id=game_id, user_id=user_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 

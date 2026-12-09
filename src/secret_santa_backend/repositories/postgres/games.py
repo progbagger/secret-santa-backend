@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import RowMapping, delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from secret_santa_backend.entities.game import Game
+from secret_santa_backend.entities.game import Game, GameState
 from secret_santa_backend.repositories.postgres.database import get
 from secret_santa_backend.repositories.postgres.schema import santa_game_participants, santa_games
 
@@ -71,13 +71,22 @@ async def update_game(game: Game) -> Game:
     return _to_game(row)
 
 
-async def delete_game(*, organizer_user_id: int, game_id: UUID) -> bool:
+async def update_game_state(*, game_id: UUID, state: GameState) -> Game:
     statement = (
-        delete(santa_games)
-        .where(santa_games.c.id == game_id, santa_games.c.organizer_user_id == organizer_user_id)
-        .returning(santa_games.c.id)
+        update(santa_games)
+        .where(santa_games.c.id == game_id)
+        .values(state=state.value, updated_at=func.clock_timestamp())
+        .returning(*santa_games.c)
     )
-    return (await get().execute(statement)).scalar_one_or_none() is not None
+    row = (await get().execute(statement)).mappings().one()
+    return _to_game(row)
+
+
+async def delete_game(*, organizer_user_id: int, game_id: UUID) -> None:
+    statement = delete(santa_games).where(
+        santa_games.c.id == game_id, santa_games.c.organizer_user_id == organizer_user_id
+    )
+    await get().execute(statement)
 
 
 async def lock_game_key(*, organizer_user_id: int, game_id: UUID) -> bool:
@@ -120,6 +129,7 @@ def _to_game(row: RowMapping) -> Game:
         organizer_user_id=row["organizer_user_id"],
         name=row["name"],
         description=row["description"],
+        state=GameState(row["state"]),
         starts_at=row["starts_at"],
         ends_at=row["ends_at"],
         created_at=row["created_at"],

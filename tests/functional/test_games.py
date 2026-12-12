@@ -70,6 +70,7 @@ async def test_create_game_persists_normalized_name_and_timezone_timestamps(
             organizer_user_id=organizer_id,
             name="Новый год 2026",
             description="Семья и друзья",
+            state="registration_open",
             starts_at=None,
             ends_at=None,
         ),
@@ -78,7 +79,13 @@ async def test_create_game_persists_normalized_name_and_timezone_timestamps(
     row = await connection.fetchrow("SELECT * FROM santa_games WHERE id = $1", game_id)
     assert_that(
         dict(row),
-        has_entries(id=game_id, organizer_user_id=organizer_id, name="Новый год 2026", description="Семья и друзья"),
+        has_entries(
+            id=game_id,
+            organizer_user_id=organizer_id,
+            name="Новый год 2026",
+            description="Семья и друзья",
+            state="registration_open",
+        ),
     )
     for field in ("created_at", "updated_at"):
         timestamp = datetime.fromisoformat(game[field])
@@ -584,6 +591,193 @@ async def test_delete_game_removes_participant_rows_and_preserves_users(
     assert await connection.fetchval("SELECT count(*) FROM users WHERE id = $1", user_id) == 1
 
 
+async def test_registration_transitions_preserve_game_fields_and_retries_preserve_timestamp(
+    *, client: aiohttp.ClientSession, connection: asyncpg.Connection, created_game: dict[str, Any]
+) -> None:
+    # arrange
+    game = _path(created_game)
+    collection = f"/api/v1/users/{created_game['organizer_user_id']}/games"
+
+    # act & assert
+    response = await client.post(f"{game}/registration/reopen")
+    assert response.status == 200
+    assert_that(await response.json(), equal_to(created_game))
+
+    previous = created_game
+    for action, state in (("close", "registration_closed"), ("reopen", "registration_open")):
+        action_url = f"{game}/registration/{action}"
+        response = await client.post(action_url)
+        assert response.status == 200
+        current = await response.json()
+
+        updated_at = datetime.fromisoformat(current["updated_at"])
+        assert updated_at > datetime.fromisoformat(previous["updated_at"])
+        assert_that(current, equal_to(dict(created_game, state=state, updated_at=current["updated_at"])))
+        repeated = await client.post(action_url)
+        assert repeated.status == 200
+        assert_that(await repeated.json(), equal_to(current))
+        assert_that(await (await client.get(game)).json(), equal_to(current))
+        assert_that(await (await client.get(collection)).json(), equal_to([current]))
+        row = await connection.fetchrow(
+            "SELECT state, updated_at FROM santa_games WHERE id = $1", UUID(created_game["id"])
+        )
+        assert_that(dict(row), equal_to({"state": state, "updated_at": updated_at}))
+        previous = current
+
+
+@pytest.mark.parametrize("action", ["close", "reopen"])
+async def test_registration_actions_hide_foreign_or_missing_game(
+    *, client: aiohttp.ClientSession, created_game: dict[str, Any], action: str
+) -> None:
+    # arrange
+    other = await _register_user(client)
+    owner = created_game["organizer_user_id"]
+
+    # act & assert
+    for organizer_id, game_id in ((other, created_game["id"]), (owner, uuid4())):
+        response = await client.post(f"/api/v1/users/{organizer_id}/games/{game_id}/registration/{action}")
+        assert response.status == 404
+        assert_that(await response.json(), equal_to({"detail": "Game or organizer not found"}))
+
+    assert_that(await (await client.get(_path(created_game))).json(), equal_to(created_game))
+
+
+async def test_game_state_is_read_only_in_create_and_patch(
+    *, client: aiohttp.ClientSession, created_game: dict[str, Any]
+) -> None:
+    # arrange
+    game = _path(created_game)
+    collection = f"/api/v1/users/{created_game['organizer_user_id']}/games"
+
+    # act & assert
+    creation = await client.post(collection, json={"name": "Вторая", "state": "drawn"})
+    assert creation.status == 422
+    assert_that(await (await client.get(collection)).json(), equal_to([created_game]))
+
+    assert (await client.post(f"{game}/registration/close")).status == 200
+    rejected = await client.patch(game, json={"name": "Новое имя", "state": "registration_open"})
+    assert rejected.status == 422
+    patch = await client.patch(game, json={"name": "Новое имя"})
+    assert patch.status == 200
+    assert_that(await patch.json(), has_entries(state="registration_closed", name="Новое имя"))
+
+
+async def test_closed_registration_freezes_roster_until_reopened(
+    *, client: aiohttp.ClientSession, created_game: dict[str, Any]
+) -> None:
+    # arrange
+    game = _path(created_game)
+    participants = f"{game}/participants"
+    member = created_game["organizer_user_id"]
+    newcomer = await _register_user(client)
+    assert (await client.put(f"{participants}/{member}")).status == 204
+    assert (await client.post(f"{game}/registration/close")).status == 200
+
+    # act & assert
+    for method in ("PUT", "DELETE"):
+        for user_id in (member, newcomer):
+            rejected = await client.request(method, f"{participants}/{user_id}")
+            assert rejected.status == 409
+            assert_that(await rejected.json(), equal_to({"detail": "Game state does not allow this operation"}))
+    assert_that(await (await client.get(participants)).json(), equal_to([{"user_id": member}]))
+
+    assert (await client.post(f"{game}/registration/reopen")).status == 200
+    assert (await client.put(f"{participants}/{newcomer}")).status == 204
+    assert (await client.delete(f"{participants}/{member}")).status == 204
+    assert_that(await (await client.get(participants)).json(), equal_to([{"user_id": newcomer}]))
+
+
+async def test_drawn_game_keeps_state_and_roster_on_registration_and_delete_requests(
+    *, client: aiohttp.ClientSession, connection: asyncpg.Connection, created_game: dict[str, Any]
+) -> None:
+    # arrange
+    game = _path(created_game)
+    member = created_game["organizer_user_id"]
+    newcomer = await _register_user(client)
+    assert (await client.put(f"{game}/participants/{member}")).status == 204
+    await connection.execute("UPDATE santa_games SET state = 'drawn' WHERE id = $1", UUID(created_game["id"]))
+
+    # act
+    responses = [
+        await client.post(f"{game}/registration/close"),
+        await client.post(f"{game}/registration/reopen"),
+        await client.put(f"{game}/participants/{newcomer}"),
+        await client.delete(f"{game}/participants/{member}"),
+        await client.delete(game),
+    ]
+
+    # assert
+    assert_that([response.status for response in responses], equal_to([409] * len(responses)))
+    assert_that(await (await client.get(game)).json(), equal_to(dict(created_game, state="drawn")))
+    roster = await client.get(f"{game}/participants")
+    assert roster.status == 200
+    assert_that(await roster.json(), equal_to([{"user_id": member}]))
+
+
+async def test_organizer_can_delete_game_after_closing_registration(
+    *, client: aiohttp.ClientSession, created_game: dict[str, Any]
+) -> None:
+    # arrange
+    game = _path(created_game)
+    assert (await client.post(f"{game}/registration/close")).status == 200
+
+    # act & assert
+    assert (await client.delete(game)).status == 204
+    assert (await client.get(game)).status == 404
+
+
+async def _wait_for_lock_waiters(connection: asyncpg.Connection, expected: int) -> None:
+    async with asyncio.timeout(5):
+        while True:
+            await connection.execute("SELECT pg_stat_clear_snapshot()")
+            count = await connection.fetchval(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+            if count == expected:
+                return
+
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+@pytest.mark.parametrize("close_first", [True, False], ids=["close-first", "roster-first"])
+async def test_close_and_roster_change_serialize_on_the_same_game(
+    *,
+    client: aiohttp.ClientSession,
+    connection: asyncpg.Connection,
+    created_game: dict[str, Any],
+    method: str,
+    close_first: bool,
+) -> None:
+    # arrange
+    game = _path(created_game)
+    game_id = UUID(created_game["id"])
+    participant = await _register_user(client)
+    participant_path = f"{game}/participants/{participant}"
+    if method == "DELETE":
+        assert (await client.put(participant_path)).status == 204
+
+    # act
+    async with asyncio.TaskGroup() as requests, connection.transaction():
+        await connection.fetchval("SELECT id FROM santa_games WHERE id = $1 FOR NO KEY UPDATE", game_id)
+        close = ("POST", f"{game}/registration/close")
+        change = (method, participant_path)
+        first_request, second_request = (close, change) if close_first else (change, close)
+        first = requests.create_task(client.request(*first_request))
+        await _wait_for_lock_waiters(connection, 1)
+        second = requests.create_task(client.request(*second_request))
+        await _wait_for_lock_waiters(connection, 2)
+
+    # assert
+    closed, changed = (first.result(), second.result()) if close_first else (second.result(), first.result())
+    assert closed.status == 200
+    assert_that(await closed.json(), has_entries(state="registration_closed"))
+    assert changed.status == (409 if close_first else 204)
+    expected_members = [participant] if (method == "DELETE") == close_first else []
+    members = await connection.fetch("SELECT user_id FROM santa_game_participants WHERE game_id = $1", game_id)
+    assert_that([row["user_id"] for row in members], equal_to(expected_members))
+
+
 async def test_games_require_bearer_and_old_group_routes_are_removed(
     *, running_backend: BackendEnvironment, client: aiohttp.ClientSession, created_game: dict[str, Any]
 ) -> None:
@@ -595,10 +789,11 @@ async def test_games_require_bearer_and_old_group_routes_are_removed(
     async with aiohttp.ClientSession(base_url=running_backend.api_url) as anonymous:
         game_response = await anonymous.get(game)
         participants_response = await anonymous.put(f"{game}/participants/{owner}")
+        close_response = await anonymous.post(f"{game}/registration/close")
     former_route = await client.get(game.replace("/games/", "/groups/"))
 
     # assert
-    assert game_response.status == participants_response.status == 401
+    assert game_response.status == participants_response.status == close_response.status == 401
     assert former_route.status == 404
     assert_that(await former_route.json(), equal_to({"detail": "Not Found"}))
 
@@ -621,6 +816,8 @@ async def test_game_openapi_has_stable_operations_and_response_schemas(client: a
         ("get", collection, "list_games", "200", {"type": "array", "items": game_model}),
         ("get", game, "get_game", "200", game_model),
         ("patch", game, "update_game", "200", game_model),
+        ("post", f"{game}/registration/close", "close_game_registration", "200", game_model),
+        ("post", f"{game}/registration/reopen", "reopen_game_registration", "200", game_model),
         ("delete", game, "delete_game", "204", None),
         ("get", participants, "list_game_participants", "200", {"type": "array", "items": participant_model}),
         ("put", participant, "add_game_participant", "204", None),
@@ -631,6 +828,15 @@ async def test_game_openapi_has_stable_operations_and_response_schemas(client: a
         assert "игр" in operation["description"].lower()
         assert_that(operation["security"], equal_to([{"ServiceBearer": []}]))
         assert {"401", "404", "422", "503"} <= operation["responses"].keys()
+        if operation_id in {
+            "close_game_registration",
+            "reopen_game_registration",
+            "delete_game",
+            "add_game_participant",
+            "remove_game_participant",
+        }:
+            conflict = operation["responses"]["409"]["content"]["application/json"]["schema"]
+            assert_that(conflict, has_entries({"$ref": "#/components/schemas/GameConflictResponse"}))
         successful_response = operation["responses"][status_code]
         if response_model is None:
             assert "content" not in successful_response
@@ -642,9 +848,20 @@ async def test_game_openapi_has_stable_operations_and_response_schemas(client: a
     assert_that(
         set(models["GameResponse"]["required"]),
         equal_to(
-            {"id", "organizer_user_id", "name", "description", "starts_at", "ends_at", "created_at", "updated_at"}
+            {
+                "id",
+                "organizer_user_id",
+                "name",
+                "description",
+                "state",
+                "starts_at",
+                "ends_at",
+                "created_at",
+                "updated_at",
+            }
         ),
     )
+    assert_that(models["GameState"]["enum"], equal_to(["registration_open", "registration_closed", "drawn"]))
     assert models["GameUpdateRequest"]["additionalProperties"] is False
     assert models["GameUpdateRequest"]["properties"]["name"]["type"] == "string"
     for model in ("GameCreateRequest", "GameUpdateRequest", "GameResponse"):

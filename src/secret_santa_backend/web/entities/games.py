@@ -5,6 +5,8 @@ from uuid import UUID
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
+from secret_santa_backend.entities.game import GameState
+
 
 def _strip_name(value: object) -> object:
     return value.strip() if isinstance(value, str) else value
@@ -69,6 +71,7 @@ class GameResponse(BaseModel):
     organizer_user_id: int
     name: str
     description: str | None
+    state: GameState
     starts_at: datetime | None
     ends_at: datetime | None
     created_at: datetime
@@ -76,6 +79,10 @@ class GameResponse(BaseModel):
 
 
 class GameNotFoundResponse(BaseModel):
+    detail: str
+
+
+class GameConflictResponse(BaseModel):
     detail: str
 
 

@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -33,7 +34,7 @@ async def test_alembic_upgrade_creates_users_schema(running_backend: BackendEnvi
     finally:
         await connection.close()
 
-    assert_that(revision, equal_to("0003"))
+    assert_that(revision, equal_to("0004"))
     assert_that(
         [dict(column) for column in columns],
         equal_to(
@@ -228,7 +229,7 @@ async def test_game_migration_preserves_groups_and_users_through_upgrade_and_dow
         expected_users = {row["id"]: dict(row) for row in users}
 
         # act
-        await asyncio.to_thread(legacy_database.migrate)
+        await asyncio.to_thread(legacy_database.migrate, "0003")
 
         # assert
         assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0003"
@@ -299,5 +300,104 @@ async def test_game_schema_enforces_schedule_and_participant_integrity(running_b
             await connection.execute("DELETE FROM users WHERE id = $1", participant)
         with pytest.raises(asyncpg.RestrictViolationError, match="fk_santa_games_organizer"):
             await connection.execute("DELETE FROM users WHERE id = $1", organizer)
+    finally:
+        await connection.close()
+
+
+@dataclass(frozen=True, slots=True)
+class GameStateMigrationData:
+    connection: asyncpg.Connection
+    game: asyncpg.Record
+    roster: list[asyncpg.Record]
+    users: list[asyncpg.Record]
+
+
+@pytest.fixture
+async def game_before_state_migration(legacy_database: BackendEnvironment) -> AsyncIterator[GameStateMigrationData]:
+    await asyncio.to_thread(legacy_database.migrate, "0003")
+    connection = await asyncpg.connect(legacy_database.asyncpg_url)
+    try:
+        users = await connection.fetch("INSERT INTO users (login) VALUES ('owner'), ('member') RETURNING *")
+        owner, member = users
+        game_id = uuid4()
+        game = await connection.fetchrow(
+            """
+            INSERT INTO santa_games
+                (id, organizer_user_id, name, description, starts_at, ends_at, created_at, updated_at)
+            VALUES ($1, $2, 'Семья', 'Подарки', '2026-12-20T12:00:00+07:00', '2026-12-31T12:00:00+07:00',
+                    '2026-11-15T12:00:00+07:00', '2026-11-30T12:00:00+07:00')
+            RETURNING *
+            """,
+            game_id,
+            owner["id"],
+        )
+        await connection.execute(
+            "INSERT INTO santa_game_participants (game_id, user_id) VALUES ($1, $2)", game_id, member["id"]
+        )
+        roster = await connection.fetch("SELECT * FROM santa_game_participants")
+
+        yield GameStateMigrationData(connection=connection, game=game, roster=roster, users=users)
+    finally:
+        await connection.close()
+
+
+async def test_game_state_upgrade_opens_registration_and_preserves_existing_data(
+    *, legacy_database: BackendEnvironment, game_before_state_migration: GameStateMigrationData
+) -> None:
+    # arrange
+    data = game_before_state_migration
+    connection = data.connection
+
+    # act
+    await asyncio.to_thread(legacy_database.migrate)
+
+    # assert
+    assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0004"
+    upgraded = await connection.fetchrow("SELECT * FROM santa_games WHERE id = $1", data.game["id"])
+    assert_that(dict(upgraded), equal_to(dict(data.game, state="registration_open")))
+    assert_that(await connection.fetch("SELECT * FROM santa_game_participants"), equal_to(data.roster))
+    assert_that(await connection.fetch("SELECT * FROM users ORDER BY id"), equal_to(data.users))
+
+
+async def test_game_state_downgrade_preserves_game_and_roster(
+    *, legacy_database: BackendEnvironment, game_before_state_migration: GameStateMigrationData
+) -> None:
+    # arrange
+    data = game_before_state_migration
+    connection = data.connection
+    game_id = data.game["id"]
+    await asyncio.to_thread(legacy_database.migrate)
+    await connection.execute("UPDATE santa_games SET state = 'registration_closed' WHERE id = $1", game_id)
+
+    # act
+    await asyncio.to_thread(legacy_database.migrate, "0003", direction="downgrade")
+
+    # assert
+    assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0003"
+    downgraded = await connection.fetchrow("SELECT * FROM santa_games WHERE id = $1", game_id)
+    assert_that(dict(downgraded), equal_to(dict(data.game)))
+    assert_that(await connection.fetch("SELECT * FROM santa_game_participants"), equal_to(data.roster))
+
+
+@pytest.mark.parametrize(
+    ("invalid_state", "error"),
+    [("invalid", asyncpg.CheckViolationError), (None, asyncpg.NotNullViolationError)],
+)
+async def test_game_schema_rejects_invalid_state(
+    *, running_backend: BackendEnvironment, invalid_state: str | None, error: type[Exception]
+) -> None:
+    connection = await asyncpg.connect(running_backend.asyncpg_url)
+    try:
+        # arrange
+        owner = await connection.fetchval("INSERT INTO users (login) VALUES ($1) RETURNING id", uuid4().hex)
+
+        # act & assert
+        with pytest.raises(error):
+            await connection.execute(
+                "INSERT INTO santa_games (id, organizer_user_id, name, state) VALUES ($1, $2, 'Семья', $3)",
+                uuid4(),
+                owner,
+                invalid_state,
+            )
     finally:
         await connection.close()

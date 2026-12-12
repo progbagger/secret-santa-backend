@@ -2,7 +2,7 @@ from dataclasses import replace
 from datetime import datetime
 from uuid import UUID
 
-from secret_santa_backend.entities.game import Game, GameUpdate
+from secret_santa_backend.entities.game import Game, GameState, GameUpdate
 from secret_santa_backend.repositories.postgres import games, transaction, users
 
 
@@ -16,6 +16,10 @@ class ParticipantUserNotFoundError(Exception):
 
 class InvalidGameScheduleError(Exception):
     """The game ends at or before it starts."""
+
+
+class GameStateConflictError(Exception):
+    """The game state does not allow the requested operation."""
 
 
 async def create_game(
@@ -59,9 +63,7 @@ async def get_game(*, organizer_user_id: int, game_id: UUID) -> Game:
 
 async def update_game(*, organizer_user_id: int, game_id: UUID, changes: GameUpdate) -> Game:
     async with transaction():
-        game = await games.get_game(organizer_user_id=organizer_user_id, game_id=game_id, for_update=True)
-        if game is None:
-            raise GameNotFoundError
+        game = await _lock_owned_game(organizer_user_id=organizer_user_id, game_id=game_id)
 
         updated = replace(
             game,
@@ -77,22 +79,39 @@ async def update_game(*, organizer_user_id: int, game_id: UUID, changes: GameUpd
         return await games.update_game(updated)
 
 
+async def set_registration_open(*, organizer_user_id: int, game_id: UUID, registration_open: bool) -> Game:
+    target = GameState.REGISTRATION_OPEN if registration_open else GameState.REGISTRATION_CLOSED
+
+    async with transaction():
+        game = await _lock_owned_game(organizer_user_id=organizer_user_id, game_id=game_id)
+        if game.state == GameState.DRAWN:
+            raise GameStateConflictError
+        if game.state == target:
+            return game
+
+        return await games.update_game_state(game_id=game.id, state=target)
+
+
 async def delete_game(*, organizer_user_id: int, game_id: UUID) -> None:
     async with transaction():
-        if not await games.delete_game(organizer_user_id=organizer_user_id, game_id=game_id):
-            raise GameNotFoundError
+        game = await _lock_owned_game(organizer_user_id=organizer_user_id, game_id=game_id)
+        if game.state == GameState.DRAWN:
+            raise GameStateConflictError
+
+        await games.delete_game(organizer_user_id=organizer_user_id, game_id=game_id)
 
 
 async def list_participants(*, organizer_user_id: int, game_id: UUID) -> list[int]:
     async with transaction():
-        await _require_game_key(organizer_user_id=organizer_user_id, game_id=game_id)
+        if not await games.lock_game_key(organizer_user_id=organizer_user_id, game_id=game_id):
+            raise GameNotFoundError
 
         return await games.list_participants(game_id)
 
 
 async def add_participant(*, organizer_user_id: int, game_id: UUID, user_id: int) -> None:
     async with transaction():
-        await _require_game_key(organizer_user_id=organizer_user_id, game_id=game_id)
+        await _require_open_registration(organizer_user_id=organizer_user_id, game_id=game_id)
         if not await users.lock_user(user_id):
             raise ParticipantUserNotFoundError
 
@@ -101,14 +120,23 @@ async def add_participant(*, organizer_user_id: int, game_id: UUID, user_id: int
 
 async def remove_participant(*, organizer_user_id: int, game_id: UUID, user_id: int) -> None:
     async with transaction():
-        await _require_game_key(organizer_user_id=organizer_user_id, game_id=game_id)
+        await _require_open_registration(organizer_user_id=organizer_user_id, game_id=game_id)
 
         await games.remove_participant(game_id=game_id, user_id=user_id)
 
 
-async def _require_game_key(*, organizer_user_id: int, game_id: UUID) -> None:
-    if not await games.lock_game_key(organizer_user_id=organizer_user_id, game_id=game_id):
+async def _lock_owned_game(*, organizer_user_id: int, game_id: UUID) -> Game:
+    game = await games.get_game(organizer_user_id=organizer_user_id, game_id=game_id, for_update=True)
+    if game is None:
         raise GameNotFoundError
+
+    return game
+
+
+async def _require_open_registration(*, organizer_user_id: int, game_id: UUID) -> None:
+    game = await _lock_owned_game(organizer_user_id=organizer_user_id, game_id=game_id)
+    if game.state != GameState.REGISTRATION_OPEN:
+        raise GameStateConflictError
 
 
 def _validate_schedule(*, starts_at: datetime | None, ends_at: datetime | None) -> None:

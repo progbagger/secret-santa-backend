@@ -12,6 +12,7 @@ from secret_santa_backend.repositories.postgres import PostgresDatabase, get_dat
 from secret_santa_backend.services import register_user as register_user_service
 from secret_santa_backend.services.games import (
     GameNotFoundError,
+    GameStateConflictError,
     InvalidGameScheduleError,
     ParticipantUserNotFoundError,
 )
@@ -82,6 +83,13 @@ def create_app() -> FastAPI:
     @app.exception_handler(GameNotFoundError)
     async def game_not_found(_: Request, __: GameNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Game or organizer not found"})
+
+    @app.exception_handler(GameStateConflictError)
+    async def game_state_conflict(_: Request, __: GameStateConflictError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": "Game state does not allow this operation"},
+        )
 
     @app.exception_handler(ParticipantUserNotFoundError)
     async def participant_user_not_found(_: Request, __: ParticipantUserNotFoundError) -> JSONResponse:

@@ -34,7 +34,7 @@ async def test_alembic_upgrade_creates_users_schema(running_backend: BackendEnvi
     finally:
         await connection.close()
 
-    assert_that(revision, equal_to("0004"))
+    assert_that(revision, equal_to("0005"))
     assert_that(
         [dict(column) for column in columns],
         equal_to(
@@ -349,7 +349,7 @@ async def test_game_state_upgrade_opens_registration_and_preserves_existing_data
     connection = data.connection
 
     # act
-    await asyncio.to_thread(legacy_database.migrate)
+    await asyncio.to_thread(legacy_database.migrate, "0004")
 
     # assert
     assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0004"
@@ -366,7 +366,7 @@ async def test_game_state_downgrade_preserves_game_and_roster(
     data = game_before_state_migration
     connection = data.connection
     game_id = data.game["id"]
-    await asyncio.to_thread(legacy_database.migrate)
+    await asyncio.to_thread(legacy_database.migrate, "0004")
     await connection.execute("UPDATE santa_games SET state = 'registration_closed' WHERE id = $1", game_id)
 
     # act
@@ -401,3 +401,61 @@ async def test_game_schema_rejects_invalid_state(
             )
     finally:
         await connection.close()
+
+
+@pytest.fixture
+async def game_before_invitation_migration(
+    *, legacy_database: BackendEnvironment, game_before_state_migration: GameStateMigrationData
+) -> GameStateMigrationData:
+    data = game_before_state_migration
+    await asyncio.to_thread(legacy_database.migrate, "0004")
+    game = await data.connection.fetchrow(
+        "UPDATE santa_games SET state = 'registration_closed' WHERE id = $1 RETURNING *", data.game["id"]
+    )
+    return GameStateMigrationData(connection=data.connection, game=game, roster=data.roster, users=data.users)
+
+
+async def test_invitation_upgrade_preserves_existing_games_users_and_rosters(
+    *, legacy_database: BackendEnvironment, game_before_invitation_migration: GameStateMigrationData
+) -> None:
+    # arrange
+    data = game_before_invitation_migration
+    connection = data.connection
+
+    # act
+    await asyncio.to_thread(legacy_database.migrate, "0005")
+
+    # assert
+    assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0005"
+    assert await connection.fetchval("SELECT count(*) FROM santa_game_invitations") == 0
+    assert_that(
+        await connection.fetchrow("SELECT * FROM santa_games WHERE id = $1", data.game["id"]), equal_to(data.game)
+    )
+    assert_that(await connection.fetch("SELECT * FROM santa_game_participants"), equal_to(data.roster))
+    assert_that(await connection.fetch("SELECT * FROM users ORDER BY id"), equal_to(data.users))
+
+
+async def test_invitation_downgrade_removes_invitation_table_and_preserves_game_data(
+    *, legacy_database: BackendEnvironment, game_before_invitation_migration: GameStateMigrationData
+) -> None:
+    # arrange
+    data = game_before_invitation_migration
+    connection = data.connection
+    await asyncio.to_thread(legacy_database.migrate, "0005")
+    await connection.execute(
+        "INSERT INTO santa_game_invitations (id, game_id, login) VALUES ($1, $2, 'before-registration')",
+        uuid4(),
+        data.game["id"],
+    )
+
+    # act
+    await asyncio.to_thread(legacy_database.migrate, "0004", direction="downgrade")
+
+    # assert
+    assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0004"
+    assert await connection.fetchval("SELECT to_regclass('santa_game_invitations')") is None
+    assert_that(
+        await connection.fetchrow("SELECT * FROM santa_games WHERE id = $1", data.game["id"]), equal_to(data.game)
+    )
+    assert_that(await connection.fetch("SELECT * FROM santa_game_participants"), equal_to(data.roster))
+    assert_that(await connection.fetch("SELECT * FROM users ORDER BY id"), equal_to(data.users))

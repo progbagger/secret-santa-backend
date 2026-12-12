@@ -16,9 +16,11 @@ from secret_santa_backend.services.games import (
     InvalidGameScheduleError,
     ParticipantUserNotFoundError,
 )
+from secret_santa_backend.services.invitations import InvitationNotFoundError, InvitationStateConflictError
 from secret_santa_backend.web.auth import BearerMiddleware, is_api_path
 from secret_santa_backend.web.entities import HealthResponse, UserRegistrationRequest, UserResponse
 from secret_santa_backend.web.games import create_game_router
+from secret_santa_backend.web.invitations import create_invitation_router
 
 
 class AppState(TypedDict):
@@ -79,6 +81,7 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(BearerMiddleware)
     app.include_router(create_game_router())
+    app.include_router(create_invitation_router())
 
     @app.exception_handler(GameNotFoundError)
     async def game_not_found(_: Request, __: GameNotFoundError) -> JSONResponse:
@@ -89,6 +92,17 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": "Game state does not allow this operation"},
+        )
+
+    @app.exception_handler(InvitationNotFoundError)
+    async def invitation_not_found(_: Request, __: InvitationNotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Invitation or user not found"})
+
+    @app.exception_handler(InvitationStateConflictError)
+    async def invitation_state_conflict(_: Request, __: InvitationStateConflictError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": "Invitation state does not allow this operation"},
         )
 
     @app.exception_handler(ParticipantUserNotFoundError)

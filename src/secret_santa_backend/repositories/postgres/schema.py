@@ -5,6 +5,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Identity,
+    Index,
     MetaData,
     String,
     Table,
@@ -15,6 +16,7 @@ from sqlalchemy import (
 )
 
 from secret_santa_backend.entities.game import GameState
+from secret_santa_backend.entities.invitation import InvitationState
 
 metadata = MetaData()
 
@@ -75,4 +77,32 @@ santa_game_participants = Table(
         primary_key=True,
         index=True,
     ),
+)
+
+santa_game_invitations = Table(
+    "santa_game_invitations",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column(
+        "game_id",
+        Uuid,
+        ForeignKey("santa_games.id", name="fk_santa_game_invitations_game", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    ),
+    Column("login", String(255), nullable=False),
+    Column("state", String(8), nullable=False, server_default=InvitationState.PENDING.value),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()),
+    CheckConstraint(
+        "char_length(login) BETWEEN 1 AND 255 AND login = btrim(login)", name="ck_santa_game_invitations_login"
+    ),
+    CheckConstraint("state IN ('pending', 'accepted', 'declined', 'revoked')", name="ck_santa_game_invitations_state"),
+)
+
+Index(
+    "uq_santa_game_invitations_pending",
+    santa_game_invitations.c.login,
+    santa_game_invitations.c.game_id,
+    unique=True,
+    postgresql_where=santa_game_invitations.c.state == InvitationState.PENDING.value,
 )

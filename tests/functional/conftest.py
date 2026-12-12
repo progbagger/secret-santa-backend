@@ -4,7 +4,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -248,6 +248,36 @@ def running_backend(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Backen
         yield environment
     finally:
         environment.close()
+
+
+@pytest.fixture
+async def client(running_backend: BackendEnvironment) -> AsyncIterator[aiohttp.ClientSession]:
+    async with aiohttp.ClientSession(
+        base_url=running_backend.api_url, headers=running_backend.authorization
+    ) as http_client:
+        yield http_client
+
+
+@pytest.fixture
+async def connection(running_backend: BackendEnvironment) -> AsyncIterator[asyncpg.Connection]:
+    database_connection = await asyncpg.connect(running_backend.asyncpg_url)
+    try:
+        yield database_connection
+    finally:
+        await database_connection.close()
+
+
+async def wait_for_lock_waiters(connection: asyncpg.Connection, expected: int) -> None:
+    async with asyncio.timeout(5):
+        while True:
+            await connection.execute("SELECT pg_stat_clear_snapshot()")
+            count = await connection.fetchval(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+            if count == expected:
+                return
+
+            await asyncio.sleep(0.01)
 
 
 @pytest.fixture

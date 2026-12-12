@@ -1,5 +1,4 @@
 import asyncio
-from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -9,24 +8,7 @@ import asyncpg
 import pytest
 from hamcrest import assert_that, equal_to, has_entries, has_length, none
 
-from tests.functional.conftest import BackendEnvironment
-
-
-@pytest.fixture
-async def client(running_backend: BackendEnvironment) -> AsyncIterator[aiohttp.ClientSession]:
-    async with aiohttp.ClientSession(
-        base_url=running_backend.api_url, headers=running_backend.authorization
-    ) as http_client:
-        yield http_client
-
-
-@pytest.fixture
-async def connection(running_backend: BackendEnvironment) -> AsyncIterator[asyncpg.Connection]:
-    database_connection = await asyncpg.connect(running_backend.asyncpg_url)
-    try:
-        yield database_connection
-    finally:
-        await database_connection.close()
+from tests.functional.conftest import BackendEnvironment, wait_for_lock_waiters
 
 
 async def _register_user(client: aiohttp.ClientSession) -> int:
@@ -726,19 +708,6 @@ async def test_organizer_can_delete_game_after_closing_registration(
     assert (await client.get(game)).status == 404
 
 
-async def _wait_for_lock_waiters(connection: asyncpg.Connection, expected: int) -> None:
-    async with asyncio.timeout(5):
-        while True:
-            await connection.execute("SELECT pg_stat_clear_snapshot()")
-            count = await connection.fetchval(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
-            )
-            if count == expected:
-                return
-
-            await asyncio.sleep(0.01)
-
-
 @pytest.mark.parametrize("method", ["PUT", "DELETE"])
 @pytest.mark.parametrize("close_first", [True, False], ids=["close-first", "roster-first"])
 async def test_close_and_roster_change_serialize_on_the_same_game(
@@ -764,9 +733,9 @@ async def test_close_and_roster_change_serialize_on_the_same_game(
         change = (method, participant_path)
         first_request, second_request = (close, change) if close_first else (change, close)
         first = requests.create_task(client.request(*first_request))
-        await _wait_for_lock_waiters(connection, 1)
+        await wait_for_lock_waiters(connection, 1)
         second = requests.create_task(client.request(*second_request))
-        await _wait_for_lock_waiters(connection, 2)
+        await wait_for_lock_waiters(connection, 2)
 
     # assert
     closed, changed = (first.result(), second.result()) if close_first else (second.result(), first.result())

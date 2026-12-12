@@ -4,9 +4,11 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Identity,
     Index,
     MetaData,
+    PrimaryKeyConstraint,
     String,
     Table,
     Text,
@@ -105,4 +107,27 @@ Index(
     santa_game_invitations.c.game_id,
     unique=True,
     postgresql_where=santa_game_invitations.c.state == InvitationState.PENDING.value,
+)
+
+santa_game_assignments = Table(
+    "santa_game_assignments",
+    metadata,
+    Column("game_id", Uuid, nullable=False),
+    Column("giver_user_id", BigInteger, nullable=False),
+    Column("recipient_user_id", BigInteger, nullable=False),
+    PrimaryKeyConstraint("game_id", "giver_user_id", name="pk_santa_game_assignments"),
+    UniqueConstraint("game_id", "recipient_user_id", name="uq_santa_game_assignments_recipient"),
+    ForeignKeyConstraint(
+        ["game_id", "giver_user_id"],
+        ["santa_game_participants.game_id", "santa_game_participants.user_id"],
+        name="fk_santa_game_assignments_giver",
+        ondelete="RESTRICT",
+    ),
+    ForeignKeyConstraint(
+        ["game_id", "recipient_user_id"],
+        ["santa_game_participants.game_id", "santa_game_participants.user_id"],
+        name="fk_santa_game_assignments_recipient",
+        ondelete="RESTRICT",
+    ),
+    CheckConstraint("giver_user_id <> recipient_user_id", name="ck_santa_game_assignments_distinct_users"),
 )

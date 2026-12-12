@@ -1,10 +1,11 @@
+from collections.abc import Callable
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Path, Response, status
 
 from secret_santa_backend.entities.game import GameUpdate
-from secret_santa_backend.services import games
+from secret_santa_backend.services import draw, games
 from secret_santa_backend.web.entities.games import (
     GameConflictResponse,
     GameCreateRequest,
@@ -18,7 +19,7 @@ OrganizerId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 ParticipantId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 
 
-def create_game_router() -> APIRouter:
+def create_game_router(*, draw_randbelow: Callable[[int], int]) -> APIRouter:
     router = APIRouter(
         prefix="/api/v1/users/{organizer_user_id}/games",
         responses={status.HTTP_404_NOT_FOUND: {"model": GameNotFoundResponse}},
@@ -111,6 +112,26 @@ def create_game_router() -> APIRouter:
         game = await games.set_registration_open(
             organizer_user_id=organizer_user_id, game_id=game_id, registration_open=True
         )
+        return GameResponse.model_validate(game)
+
+    @router.post(
+        "/{game_id}/draw",
+        operation_id="draw_game",
+        response_model=GameResponse,
+        responses={
+            status.HTTP_409_CONFLICT: {
+                "model": GameConflictResponse,
+                "description": "Набор открыт или в игре меньше двух участников",
+            },
+            status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "Не удалось провести жеребьёвку"},
+        },
+    )
+    async def draw_game(*, organizer_user_id: OrganizerId, game_id: UUID) -> GameResponse:
+        """Провести жеребьёвку в своей игре с закрытым набором и минимум двумя участниками.
+
+        Возвращает игру в состоянии drawn. Повторный запуск возвращает текущее состояние игры.
+        """
+        game = await draw.draw_game(organizer_user_id=organizer_user_id, game_id=game_id, randbelow=draw_randbelow)
         return GameResponse.model_validate(game)
 
     @router.delete(

@@ -70,6 +70,13 @@ class BackendEnvironment:
         self._run_compose("up", "-d", "--build", "backend")
         asyncio.run(self._wait_for_stack())
 
+    def start_local_stack(self, *, backend_module: str) -> None:
+        self.start_postgres()
+        self.migrate()
+        self.start_local_issuer()
+        self.start_local_backend(module=backend_module)
+        asyncio.run(self._wait_for_stack())
+
     async def _wait_for_stack(self) -> None:
         await self.wait_for_http("/health/ready", expected_status=200, timeout=90)
         response = await self.request_token()
@@ -122,11 +129,11 @@ class BackendEnvironment:
             _stop_process(self.issuer_process)
             self.issuer_process = None
 
-    def start_local_backend(self) -> None:
+    def start_local_backend(self, *, module: str = "secret_santa_backend") -> None:
         log_path = self.work_directory / "backend.log"
         self._log_file = log_path.open("w+b")
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "secret_santa_backend"],
+            [sys.executable, "-m", module],
             cwd=ROOT,
             env={
                 **os.environ,
@@ -153,7 +160,7 @@ class BackendEnvironment:
         async with aiohttp.ClientSession(base_url=base_url, timeout=aiohttp.ClientTimeout(total=1)) as client:
             while time.monotonic() < deadline:
                 if process is not None and process.poll() is not None:
-                    log = self._read_issuer_log() if issuer else self._read_backend_log()
+                    log = self._read_issuer_log() if issuer else self.read_backend_log()
                     raise RuntimeError(f"Server exited unexpectedly:\n{log}")
 
                 try:
@@ -169,7 +176,7 @@ class BackendEnvironment:
         diagnostics = self._compose_logs()
         raise RuntimeError(
             f"Timed out waiting for {path} to return {expected_status}; last_error={last_error!r}\n"
-            f"backend log:\n{self._read_backend_log()}\nissuer log:\n{self._read_issuer_log()}\n"
+            f"backend log:\n{self.read_backend_log()}\nissuer log:\n{self._read_issuer_log()}\n"
             f"compose logs:\n{diagnostics}"
         )
 
@@ -225,7 +232,7 @@ class BackendEnvironment:
 
         return result
 
-    def _read_backend_log(self) -> str:
+    def read_backend_log(self) -> str:
         log_path = self.work_directory / "backend.log"
         if not log_path.exists():
             return ""

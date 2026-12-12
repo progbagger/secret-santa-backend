@@ -1,5 +1,6 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from random import SystemRandom
 from typing import Any, TypedDict
 
 import aiohttp
@@ -10,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from secret_santa_backend.config import Settings
 from secret_santa_backend.repositories.postgres import PostgresDatabase, get_database, use_database
 from secret_santa_backend.services import register_user as register_user_service
+from secret_santa_backend.services.draw import DrawFailedError, NotEnoughParticipantsError
 from secret_santa_backend.services.games import (
     GameNotFoundError,
     GameStateConflictError,
@@ -48,8 +50,10 @@ class BackendAPI(FastAPI):
         return schema
 
 
-def create_app() -> FastAPI:
+def create_app(*, draw_randbelow: Callable[[int], int] | None = None) -> FastAPI:
     settings = Settings.from_environment()
+    if draw_randbelow is None:
+        draw_randbelow = SystemRandom().randrange
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[AppState]:
@@ -80,7 +84,7 @@ def create_app() -> FastAPI:
         dependencies=[Depends(bind_database)],
     )
     app.add_middleware(BearerMiddleware)
-    app.include_router(create_game_router())
+    app.include_router(create_game_router(draw_randbelow=draw_randbelow))
     app.include_router(create_invitation_router())
 
     @app.exception_handler(GameNotFoundError)
@@ -93,6 +97,16 @@ def create_app() -> FastAPI:
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": "Game state does not allow this operation"},
         )
+
+    @app.exception_handler(NotEnoughParticipantsError)
+    async def not_enough_participants(_: Request, __: NotEnoughParticipantsError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT, content={"detail": "At least two participants are required"}
+        )
+
+    @app.exception_handler(DrawFailedError)
+    async def draw_failed(_: Request, __: DrawFailedError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": "Game draw failed"})
 
     @app.exception_handler(InvitationNotFoundError)
     async def invitation_not_found(_: Request, __: InvitationNotFoundError) -> JSONResponse:

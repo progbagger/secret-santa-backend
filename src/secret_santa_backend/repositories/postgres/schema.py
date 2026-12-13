@@ -29,10 +29,12 @@ users = Table(
     Column("login", String(255), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("display_name", Text, nullable=True),
     CheckConstraint(
         "char_length(login) BETWEEN 1 AND 255 AND login = btrim(login)",
         name="ck_users_login_valid",
     ),
+    CheckConstraint("char_length(display_name) BETWEEN 1 AND 100", name="ck_users_display_name_length"),
     UniqueConstraint("login", name="uq_users_login"),
 )
 

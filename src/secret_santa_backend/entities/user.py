@@ -8,6 +8,7 @@ class User:
     login: str
     created_at: datetime
     updated_at: datetime
+    display_name: str | None
 
 
 @dataclass(frozen=True, slots=True)

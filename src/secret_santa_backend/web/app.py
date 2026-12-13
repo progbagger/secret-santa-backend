@@ -1,10 +1,10 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from random import SystemRandom
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 import aiohttp
-from fastapi import Depends, FastAPI, Request, Response, status
+from fastapi import Depends, FastAPI, Path, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -25,8 +25,10 @@ from secret_santa_backend.services.games import (
     ParticipantUserNotFoundError,
 )
 from secret_santa_backend.services.invitations import InvitationNotFoundError, InvitationStateConflictError
+from secret_santa_backend.services.users import UserNotFoundError, update_user_profile
 from secret_santa_backend.web.auth import BearerMiddleware, is_api_path
 from secret_santa_backend.web.entities import HealthResponse, UserRegistrationRequest, UserResponse
+from secret_santa_backend.web.entities.users import UserProfileUpdateRequest
 from secret_santa_backend.web.games import create_draw_result_router, create_game_router
 from secret_santa_backend.web.invitations import create_invitation_router
 
@@ -143,8 +145,9 @@ def create_app(*, draw_randbelow: Callable[[int], int] | None = None) -> FastAPI
             content={"detail": "Invitation state does not allow this operation"},
         )
 
+    @app.exception_handler(UserNotFoundError)
     @app.exception_handler(ParticipantUserNotFoundError)
-    async def participant_user_not_found(_: Request, __: ParticipantUserNotFoundError) -> JSONResponse:
+    async def user_not_found(_: Request, __: UserNotFoundError | ParticipantUserNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "User not found"})
 
     @app.exception_handler(InvalidGameScheduleError)
@@ -199,11 +202,20 @@ def create_app(*, draw_randbelow: Callable[[int], int] | None = None) -> FastAPI
         if not result.created:
             response.status_code = status.HTTP_200_OK
 
-        return UserResponse(
-            id=result.user.id,
-            login=result.user.login,
-            created_at=result.user.created_at,
-            updated_at=result.user.updated_at,
-        )
+        return UserResponse.model_validate(result.user)
+
+    @app.patch(
+        "/api/v1/users/{user_id}",
+        operation_id="update_user_profile",
+        response_model=UserResponse,
+        responses={status.HTTP_404_NOT_FOUND: {"description": "User not found"}},
+    )
+    async def patch_user_profile(
+        user_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
+        payload: UserProfileUpdateRequest,
+    ) -> UserResponse:
+        """Изменить или очистить отображаемое имя пользователя."""
+        user = await update_user_profile(user_id=user_id, display_name=payload.display_name)
+        return UserResponse.model_validate(user)
 
     return app

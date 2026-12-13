@@ -34,7 +34,7 @@ async def test_alembic_upgrade_creates_users_schema(running_backend: BackendEnvi
     finally:
         await connection.close()
 
-    assert_that(revision, equal_to("0006"))
+    assert_that(revision, equal_to("0007"))
     assert_that(
         [dict(column) for column in columns],
         equal_to(
@@ -58,6 +58,7 @@ async def test_alembic_upgrade_creates_users_schema(running_backend: BackendEnvi
                     "is_nullable": "NO",
                     "is_identity": "NO",
                 },
+                {"column_name": "display_name", "data_type": "text", "is_nullable": "YES", "is_identity": "NO"},
             ]
         ),
     )
@@ -67,6 +68,7 @@ async def test_alembic_upgrade_creates_users_schema(running_backend: BackendEnvi
             "pk_users",
             "uq_users_login",
             "ck_users_login_valid",
+            "ck_users_display_name_length",
         ),
     )
 
@@ -547,3 +549,61 @@ async def test_draw_downgrade_preserves_saved_assignments_by_refusing_to_run(
         {row["giver_user_id"]: row["recipient_user_id"] for row in rows},
         equal_to({organizer: member, member: organizer}),
     )
+
+
+async def test_profile_upgrade_preserves_registered_user(legacy_database: BackendEnvironment) -> None:
+    # arrange
+    await asyncio.to_thread(legacy_database.migrate, "0006")
+    connection = await asyncpg.connect(legacy_database.asyncpg_url)
+    try:
+        original = await connection.fetchrow(
+            "INSERT INTO users (login) VALUES ('before-profile-migration') RETURNING *"
+        )
+        user_id = original["id"]
+
+        # act
+        await asyncio.to_thread(legacy_database.migrate, "0007")
+
+        # assert
+        assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0007"
+        row = await connection.fetchrow("SELECT * FROM users WHERE id = $1", user_id)
+        assert_that(dict(row), equal_to(dict(original, display_name=None)))
+    finally:
+        await connection.close()
+
+
+@pytest.mark.parametrize("display_name", ["", "А" * 101])
+async def test_user_database_rejects_out_of_range_display_name(
+    connection: asyncpg.Connection, display_name: str
+) -> None:
+    # arrange
+    user_id = await connection.fetchval("INSERT INTO users (login) VALUES ($1) RETURNING id", uuid4().hex)
+
+    # act & assert
+    with pytest.raises(asyncpg.CheckViolationError, match="ck_users_display_name_length"):
+        await connection.execute("UPDATE users SET display_name = $1 WHERE id = $2", display_name, user_id)
+
+
+async def test_profile_downgrade_preserves_registered_user(legacy_database: BackendEnvironment) -> None:
+    # arrange
+    await asyncio.to_thread(legacy_database.migrate, "0007")
+    connection = await asyncpg.connect(legacy_database.asyncpg_url)
+    try:
+        original = await connection.fetchrow(
+            """
+            INSERT INTO users (login, display_name)
+            VALUES ('before-profile-downgrade', 'Данил')
+            RETURNING id, login, created_at, updated_at
+            """
+        )
+        user_id = original["id"]
+
+        # act
+        await asyncio.to_thread(legacy_database.migrate, "0006", direction="downgrade")
+
+        # assert
+        assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0006"
+        restored = await connection.fetchrow("SELECT * FROM users WHERE id = $1", user_id)
+        assert_that(dict(restored), equal_to(dict(original)))
+    finally:
+        await connection.close()

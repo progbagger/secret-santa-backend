@@ -7,6 +7,8 @@ from fastapi import APIRouter, Path, Response, status
 from secret_santa_backend.entities.game import GameUpdate
 from secret_santa_backend.services import draw, games
 from secret_santa_backend.web.entities.games import (
+    DrawNotCompletedResponse,
+    DrawResultResponse,
     GameConflictResponse,
     GameCreateRequest,
     GameNotFoundResponse,
@@ -186,5 +188,43 @@ def create_game_router(*, draw_randbelow: Callable[[int], int]) -> APIRouter:
         """
         await games.remove_participant(organizer_user_id=organizer_user_id, game_id=game_id, user_id=user_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    return router
+
+
+def create_draw_result_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1/users/{user_id}/games/{game_id}")
+
+    @router.get(
+        "/draw-result",
+        operation_id="get_game_draw_result",
+        response_model=DrawResultResponse,
+        responses={
+            status.HTTP_200_OK: {
+                "headers": {"Cache-Control": {"schema": {"type": "string", "const": "no-store"}}},
+            },
+            status.HTTP_404_NOT_FOUND: {
+                "model": GameNotFoundResponse,
+                "description": "Игра отсутствует или пользователь не состоит в ней",
+            },
+            status.HTTP_409_CONFLICT: {
+                "model": DrawNotCompletedResponse,
+                "description": "Жеребьёвка ещё не проведена. Ответ содержит текущее состояние игры.",
+            },
+            status.HTTP_500_INTERNAL_SERVER_ERROR: {
+                "model": GameConflictResponse,
+                "description": "Не удалось прочитать результат жеребьёвки",
+            },
+        },
+    )
+    async def get_draw_result(*, user_id: ParticipantId, game_id: UUID, response: Response) -> DrawResultResponse:
+        """Получить получателя подарка действующего участника для показа в личном канале.
+
+        Доверенный клиент определяет user_id по аутентифицированному событию своей платформы.
+        Членство обязательно для всех пользователей, включая организатора.
+        """
+        recipient = await draw.get_draw_result(game_id=game_id, user_id=user_id)
+        response.headers["Cache-Control"] = "no-store"
+        return DrawResultResponse.model_validate(recipient)
 
     return router

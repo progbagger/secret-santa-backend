@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
+from secret_santa_backend.entities.draw import UndrawnGameState
 from secret_santa_backend.entities.game import GameState
 
 
@@ -88,3 +89,14 @@ class GameConflictResponse(BaseModel):
 
 class GameParticipantResponse(BaseModel):
     user_id: int
+
+
+class DrawResultResponse(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    recipient_user_id: int
+    recipient_login: str
+
+
+class DrawNotCompletedResponse(GameConflictResponse):
+    state: UndrawnGameState

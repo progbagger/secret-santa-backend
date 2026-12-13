@@ -41,7 +41,10 @@ async def _register_user(client: aiohttp.ClientSession) -> int:
 
 @pytest.fixture
 async def game(client: aiohttp.ClientSession) -> Game:
-    organizer_id = await _register_user(client)
+    return await _create_game(client, organizer_id=await _register_user(client))
+
+
+async def _create_game(client: aiohttp.ClientSession, *, organizer_id: int) -> Game:
     response = await client.post(f"/api/v1/users/{organizer_id}/games", json={"name": "Семья"})
     assert response.status == 201
     return Game(id=UUID((await response.json())["id"]), organizer_id=organizer_id)
@@ -354,3 +357,193 @@ async def test_openapi_documents_draw_contract(client: aiohttp.ClientSession) ->
         operation["responses"]["409"]["content"]["application/json"]["schema"],
         equal_to({"$ref": "#/components/schemas/GameConflictResponse"}),
     )
+
+
+def _draw_result_path(*, game_id: UUID, user_id: int) -> str:
+    return f"/api/v1/users/{user_id}/games/{game_id}/draw-result"
+
+
+async def _close_and_draw(client: aiohttp.ClientSession, game: Game) -> None:
+    assert (await client.post(f"{game.path}/registration/close")).status == 200
+    assert (await client.post(f"{game.path}/draw")).status == 200
+
+
+async def test_draw_result_returns_only_each_participants_recipient_and_preserves_saved_draw(
+    *, client: aiohttp.ClientSession, connection: asyncpg.Connection, game: Game
+) -> None:
+    # arrange
+    members = await _add_members(client=client, game=game, count=3)
+    assert (await client.put(f"{game.path}/participants/{game.organizer_id}")).status == 204
+    members.append(game.organizer_id)
+    await _close_and_draw(client, game)
+    before = await _assignments(connection=connection, game=game)
+    game_before = await (await client.get(game.path)).json()
+    users = await connection.fetch("SELECT id, login FROM users WHERE id = ANY($1::bigint[])", members)
+    logins = {user["id"]: user["login"] for user in users}
+
+    # act & assert
+    for member in members:
+        path = _draw_result_path(game_id=game.id, user_id=member)
+        expected = {"recipient_user_id": before[member], "recipient_login": logins[before[member]]}
+
+        for _ in range(2):
+            response = await client.get(path)
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert_that(await response.json(), equal_to(expected))
+
+    assert_that(await _assignments(connection=connection, game=game), equal_to(before))
+    assert_that(await (await client.get(game.path)).json(), equal_to(game_before))
+    assert_that(
+        set(game_before),
+        equal_to(
+            {
+                "id",
+                "organizer_user_id",
+                "name",
+                "description",
+                "starts_at",
+                "ends_at",
+                "state",
+                "created_at",
+                "updated_at",
+            }
+        ),
+    )
+    assert_that(
+        await (await client.get(f"{game.path}/participants")).json(),
+        equal_to([{"user_id": member} for member in sorted(members)]),
+    )
+
+
+async def test_draw_result_is_scoped_to_the_requested_game(*, client: aiohttp.ClientSession, game: Game) -> None:
+    # arrange
+    shared_member = await _register_user(client)
+    other_game = await _create_game(client, organizer_id=game.organizer_id)
+    recipients = {}
+    for current_game in (game, other_game):
+        [recipient] = await _add_members(client=client, game=current_game, count=1)
+        recipients[current_game] = recipient
+        assert (await client.put(f"{current_game.path}/participants/{shared_member}")).status == 204
+        await _close_and_draw(client, current_game)
+
+    # act & assert
+    for current_game in (game, other_game):
+        response = await client.get(_draw_result_path(game_id=current_game.id, user_id=shared_member))
+        assert response.status == 200
+        assert (await response.json())["recipient_user_id"] == recipients[current_game]
+
+    response = await client.get(_draw_result_path(game_id=other_game.id, user_id=recipients[game]))
+    assert response.status == 404
+    assert_that(await response.json(), equal_to({"detail": "Game or participant not found"}))
+
+
+@pytest.mark.parametrize("subject", ["unregistered", "nonparticipant", "organizer", "missing-game"])
+async def test_draw_result_hides_games_outside_the_users_roster(
+    *, client: aiohttp.ClientSession, game: Game, closed_roster: list[int], subject: str
+) -> None:
+    # arrange
+    assert (await client.post(f"{game.path}/draw")).status == 200
+    match subject:
+        case "unregistered":
+            user_id = 2**63 - 1
+        case "nonparticipant":
+            user_id = await _register_user(client)
+        case "organizer":
+            user_id = game.organizer_id
+        case _:
+            user_id = closed_roster[0]
+    game_id = uuid4() if subject == "missing-game" else game.id
+
+    # act
+    response = await client.get(_draw_result_path(game_id=game_id, user_id=user_id))
+
+    # assert
+    assert response.status == 404
+    assert_that(await response.json(), equal_to({"detail": "Game or participant not found"}))
+
+
+@pytest.mark.parametrize("state", ["registration_open", "registration_closed"])
+async def test_draw_result_reports_predraw_state_only_to_a_member(
+    *, client: aiohttp.ClientSession, game: Game, state: str
+) -> None:
+    # arrange
+    [member, _] = await _add_members(client=client, game=game, count=2)
+    if state == "registration_closed":
+        assert (await client.post(f"{game.path}/registration/close")).status == 200
+
+    # act
+    response = await client.get(_draw_result_path(game_id=game.id, user_id=member))
+    outsider = await client.get(_draw_result_path(game_id=game.id, user_id=game.organizer_id))
+
+    # assert
+    assert response.status == 409
+    assert_that(await response.json(), equal_to({"detail": "Game draw has not been completed", "state": state}))
+    assert outsider.status == 404
+    assert_that(await outsider.json(), equal_to({"detail": "Game or participant not found"}))
+
+
+async def test_draw_result_requires_service_bearer(
+    *, client: aiohttp.ClientSession, running_backend: BackendEnvironment, game: Game, closed_roster: list[int]
+) -> None:
+    # arrange
+    assert (await client.post(f"{game.path}/draw")).status == 200
+
+    # act
+    async with aiohttp.ClientSession(base_url=running_backend.api_url) as anonymous:
+        response = await anonymous.get(_draw_result_path(game_id=game.id, user_id=closed_roster[0]))
+
+    # assert
+    assert response.status == 401
+
+
+async def test_draw_result_fails_safely_if_a_drawn_game_is_missing_an_assignment(
+    *, client: aiohttp.ClientSession, connection: asyncpg.Connection, game: Game, closed_roster: list[int]
+) -> None:
+    # arrange
+    assert (await client.post(f"{game.path}/draw")).status == 200
+    member = closed_roster[0]
+    await connection.execute(
+        "DELETE FROM santa_game_assignments WHERE game_id = $1 AND giver_user_id = $2", game.id, member
+    )
+
+    # act
+    response = await client.get(_draw_result_path(game_id=game.id, user_id=member))
+
+    # assert
+    assert response.status == 500
+    assert_that(await response.json(), equal_to({"detail": "Game draw result could not be read"}))
+
+
+async def test_openapi_documents_draw_result_contract(client: aiohttp.ClientSession) -> None:
+    # act
+    response = await client.get("/openapi.json")
+
+    # assert
+    assert response.status == 200
+    schema = await response.json()
+    operation = schema["paths"]["/api/v1/users/{user_id}/games/{game_id}/draw-result"]["get"]
+    assert operation["operationId"] == "get_game_draw_result"
+    assert "requestBody" not in operation
+    assert_that(operation["security"], equal_to([{"ServiceBearer": []}]))
+
+    responses = operation["responses"]
+    assert {"200", "401", "404", "409", "422", "500", "503"} <= responses.keys()
+    assert_that(
+        responses["200"]["headers"]["Cache-Control"]["schema"], equal_to({"type": "string", "const": "no-store"})
+    )
+    models = schema["components"]["schemas"]
+    for code, model in (
+        ("200", "DrawResultResponse"),
+        ("404", "GameNotFoundResponse"),
+        ("409", "DrawNotCompletedResponse"),
+    ):
+        assert_that(
+            responses[code]["content"]["application/json"]["schema"],
+            equal_to({"$ref": f"#/components/schemas/{model}"}),
+        )
+    assert_that(set(models["DrawResultResponse"]["required"]), equal_to({"recipient_user_id", "recipient_login"}))
+    state = models["DrawNotCompletedResponse"]["properties"]["state"]
+    if "$ref" in state:
+        state = models[state["$ref"].rsplit("/", 1)[-1]]
+    assert_that(set(state["enum"]), equal_to({"registration_open", "registration_closed"}))

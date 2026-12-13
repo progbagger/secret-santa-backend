@@ -4,6 +4,7 @@ from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from secret_santa_backend.entities.draw import DrawRecipient, UndrawnGameState
 from secret_santa_backend.entities.game import Game, GameState
 from secret_santa_backend.repositories.postgres import assignments, games, transaction
 from secret_santa_backend.services.games import GameStateConflictError, lock_owned_game
@@ -21,6 +22,20 @@ class InvalidAssignmentsError(Exception):
 
 class DrawFailedError(Exception):
     """The draw could not be completed."""
+
+
+class DrawResultNotFoundError(Exception):
+    """The game is outside the acting user's roster."""
+
+
+class DrawNotCompletedError(Exception):
+    def __init__(self, state: UndrawnGameState) -> None:
+        super().__init__(state)
+        self.state = state
+
+
+class DrawResultReadError(Exception):
+    """The stored draw result could not be read."""
 
 
 def build_assignments(*, participants: Sequence[int], randbelow: Callable[[int], int]) -> dict[int, int]:
@@ -65,3 +80,22 @@ async def draw_game(*, organizer_user_id: int, game_id: UUID, randbelow: Callabl
     except (SQLAlchemyError, InvalidAssignmentsError) as error:
         logger.error("Draw failed for game %s (%s)", game_id, type(error).__name__)
         raise DrawFailedError from None
+
+
+async def get_draw_result(*, game_id: UUID, user_id: int) -> DrawRecipient:
+    try:
+        async with transaction():
+            result = await assignments.get_participant_draw(game_id=game_id, user_id=user_id)
+    except SQLAlchemyError as error:
+        logger.error("Could not read draw result for game %s (%s)", game_id, type(error).__name__)
+        raise DrawResultReadError from None
+
+    if result is None:
+        raise DrawResultNotFoundError
+    if result.state != GameState.DRAWN:
+        raise DrawNotCompletedError(result.state)
+    if result.recipient is None:
+        logger.error("Missing assignment for participant in drawn game %s", game_id)
+        raise DrawResultReadError
+
+    return result.recipient

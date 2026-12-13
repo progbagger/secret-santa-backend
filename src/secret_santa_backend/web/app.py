@@ -11,7 +11,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from secret_santa_backend.config import Settings
 from secret_santa_backend.repositories.postgres import PostgresDatabase, get_database, use_database
 from secret_santa_backend.services import register_user as register_user_service
-from secret_santa_backend.services.draw import DrawFailedError, NotEnoughParticipantsError
+from secret_santa_backend.services.draw import (
+    DrawFailedError,
+    DrawNotCompletedError,
+    DrawResultNotFoundError,
+    DrawResultReadError,
+    NotEnoughParticipantsError,
+)
 from secret_santa_backend.services.games import (
     GameNotFoundError,
     GameStateConflictError,
@@ -21,7 +27,7 @@ from secret_santa_backend.services.games import (
 from secret_santa_backend.services.invitations import InvitationNotFoundError, InvitationStateConflictError
 from secret_santa_backend.web.auth import BearerMiddleware, is_api_path
 from secret_santa_backend.web.entities import HealthResponse, UserRegistrationRequest, UserResponse
-from secret_santa_backend.web.games import create_game_router
+from secret_santa_backend.web.games import create_draw_result_router, create_game_router
 from secret_santa_backend.web.invitations import create_invitation_router
 
 
@@ -85,6 +91,7 @@ def create_app(*, draw_randbelow: Callable[[int], int] | None = None) -> FastAPI
     )
     app.add_middleware(BearerMiddleware)
     app.include_router(create_game_router(draw_randbelow=draw_randbelow))
+    app.include_router(create_draw_result_router())
     app.include_router(create_invitation_router())
 
     @app.exception_handler(GameNotFoundError)
@@ -107,6 +114,23 @@ def create_app(*, draw_randbelow: Callable[[int], int] | None = None) -> FastAPI
     @app.exception_handler(DrawFailedError)
     async def draw_failed(_: Request, __: DrawFailedError) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": "Game draw failed"})
+
+    @app.exception_handler(DrawResultNotFoundError)
+    async def draw_result_not_found(_: Request, __: DrawResultNotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Game or participant not found"})
+
+    @app.exception_handler(DrawNotCompletedError)
+    async def draw_not_completed(_: Request, error: DrawNotCompletedError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": "Game draw has not been completed", "state": error.state},
+        )
+
+    @app.exception_handler(DrawResultReadError)
+    async def draw_result_read_failed(_: Request, __: DrawResultReadError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": "Game draw result could not be read"}
+        )
 
     @app.exception_handler(InvitationNotFoundError)
     async def invitation_not_found(_: Request, __: InvitationNotFoundError) -> JSONResponse:

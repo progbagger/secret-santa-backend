@@ -91,6 +91,14 @@ class GameParticipantResponse(BaseModel):
     user_id: int
 
 
+class ParticipationCardResponse(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    game_id: UUID
+    game_name: str
+    state: GameState
+
+
 class DrawResultResponse(BaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 

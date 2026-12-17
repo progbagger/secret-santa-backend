@@ -2,8 +2,9 @@ from dataclasses import replace
 from datetime import datetime
 from uuid import UUID
 
-from secret_santa_backend.entities.game import Game, GameState, GameUpdate
+from secret_santa_backend.entities.game import Game, GameState, GameUpdate, ParticipationCard
 from secret_santa_backend.repositories.postgres import games, transaction, users
+from secret_santa_backend.services.users import UserNotFoundError
 
 
 class GameNotFoundError(Exception):
@@ -50,6 +51,15 @@ async def list_games(organizer_user_id: int) -> list[Game]:
             raise GameNotFoundError
 
         return await games.list_games(organizer_user_id)
+
+
+async def list_user_participations(user_id: int) -> list[ParticipationCard]:
+    async with transaction():
+        cards = await games.list_user_participations(user_id)
+        if cards is None:
+            raise UserNotFoundError
+
+        return cards
 
 
 async def get_game(*, organizer_user_id: int, game_id: UUID) -> Game:

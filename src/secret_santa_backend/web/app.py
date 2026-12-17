@@ -29,7 +29,7 @@ from secret_santa_backend.services.users import UserNotFoundError, update_user_p
 from secret_santa_backend.web.auth import BearerMiddleware, is_api_path
 from secret_santa_backend.web.entities import HealthResponse, UserRegistrationRequest, UserResponse
 from secret_santa_backend.web.entities.users import UserProfileUpdateRequest
-from secret_santa_backend.web.games import create_draw_result_router, create_game_router
+from secret_santa_backend.web.games import create_draw_result_router, create_game_router, create_participation_router
 from secret_santa_backend.web.invitations import create_invitation_router
 
 
@@ -93,6 +93,7 @@ def create_app(*, draw_randbelow: Callable[[int], int] | None = None) -> FastAPI
     )
     app.add_middleware(BearerMiddleware)
     app.include_router(create_game_router(draw_randbelow=draw_randbelow))
+    app.include_router(create_participation_router())
     app.include_router(create_draw_result_router())
     app.include_router(create_invitation_router())
 

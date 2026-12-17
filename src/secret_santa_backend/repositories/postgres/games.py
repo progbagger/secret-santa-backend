@@ -4,9 +4,9 @@ from uuid import UUID, uuid4
 from sqlalchemy import RowMapping, delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from secret_santa_backend.entities.game import Game, GameState
+from secret_santa_backend.entities.game import Game, GameState, ParticipationCard
 from secret_santa_backend.repositories.postgres.database import get
-from secret_santa_backend.repositories.postgres.schema import santa_game_participants, santa_games
+from secret_santa_backend.repositories.postgres.schema import santa_game_participants, santa_games, users
 
 
 async def create_game(
@@ -41,6 +41,28 @@ async def list_games(organizer_user_id: int) -> list[Game]:
     )
     rows = (await get().execute(statement)).mappings()
     return [_to_game(row) for row in rows]
+
+
+async def list_user_participations(user_id: int) -> list[ParticipationCard] | None:
+    statement = (
+        select(santa_games.c.id.label("game_id"), santa_games.c.name.label("game_name"), santa_games.c.state)
+        .select_from(
+            users.outerjoin(santa_game_participants, santa_game_participants.c.user_id == users.c.id).outerjoin(
+                santa_games, santa_games.c.id == santa_game_participants.c.game_id
+            )
+        )
+        .where(users.c.id == user_id)
+        .order_by(santa_games.c.created_at.desc(), santa_games.c.id)
+    )
+    rows = (await get().execute(statement)).mappings().all()
+    if not rows:
+        return None
+
+    return [
+        ParticipationCard(game_id=row["game_id"], game_name=row["game_name"], state=GameState(row["state"]))
+        for row in rows
+        if row["game_id"] is not None
+    ]
 
 
 async def get_game(*, organizer_user_id: int, game_id: UUID, for_update: bool = False) -> Game | None:

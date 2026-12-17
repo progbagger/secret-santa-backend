@@ -24,6 +24,13 @@ class Game:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ParticipationCard:
+    game_id: UUID
+    game_name: str
+    state: GameState
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class GameUpdate:
     name: str | None
     description: str | None

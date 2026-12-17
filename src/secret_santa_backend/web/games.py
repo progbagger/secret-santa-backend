@@ -15,6 +15,7 @@ from secret_santa_backend.web.entities.games import (
     GameParticipantResponse,
     GameResponse,
     GameUpdateRequest,
+    ParticipationCardResponse,
 )
 
 OrganizerId = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -188,6 +189,29 @@ def create_game_router(*, draw_randbelow: Callable[[int], int]) -> APIRouter:
         """
         await games.remove_participant(organizer_user_id=organizer_user_id, game_id=game_id, user_id=user_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    return router
+
+
+def create_participation_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1/users/{user_id}")
+
+    @router.get(
+        "/participations",
+        operation_id="list_user_participations",
+        response_model=list[ParticipationCardResponse],
+        responses={
+            status.HTTP_404_NOT_FOUND: {"model": GameNotFoundResponse, "description": "Пользователь не найден"},
+        },
+    )
+    async def list_user_participations(*, user_id: ParticipantId) -> list[ParticipationCardResponse]:
+        """Показать игры, в которых действующий пользователь состоит сейчас.
+
+        Доверенный клиент определяет внутренний ID пользователя. Карточки идут
+        от новых игр к старым, при равных датах создания — по возрастанию UUID.
+        """
+        cards = await games.list_user_participations(user_id)
+        return [ParticipationCardResponse.model_validate(card) for card in cards]
 
     return router
 

@@ -18,6 +18,7 @@ services:
       - postgres-data:/var/lib/postgresql
 
   token-issuer:
+    image: ${BACKEND_IMAGE:-${COMPOSE_PROJECT_NAME}-token-issuer}
     build:
       context: .
     command: ["uvicorn", "secret_santa_backend.token_issuer:create_app", "--factory", "--host", "0.0.0.0"]
@@ -38,6 +39,7 @@ services:
       retries: 30
 
   backend:
+    image: ${BACKEND_IMAGE:-${COMPOSE_PROJECT_NAME}-backend}
     build:
       context: .
     environment:

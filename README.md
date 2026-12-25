@@ -304,3 +304,101 @@ uv run pytest tests/functional -q
 ```
 
 Функциональным тестам нужен работающий Docker. Они сами запускают PostgreSQL, бэкенд и сервис выдачи токенов на свободных локальных портах и очищают окружение после выполнения.
+
+## Деплой в production
+
+Workflow **«Деплой в production»** выключен по умолчанию. До его включения действующая ручная выкладка не меняется. После включения успешный CI на `push` в `main` запускает выкладку проверенного SHA, если он получен при мерже PR с изменениями в `src/`, `alembic/`, `Dockerfile`, `.dockerignore`, `compose.yml`, `alembic.ini`, `pyproject.toml` или `uv.lock`. Владелец репозитория может запустить workflow вручную из `main`; используется SHA этого запуска.
+
+Actions отправляет `deploy <полный SHA>` по SSH. Учётка `deploy-secret-santa-backend` передаёт запрос через Unix-сокет root-owned исполнителю systemd. Исполнитель проверяет `origin/main`, собирает образ `secret-santa-backend-app:<SHA>` на Pi, обновляет `token-issuer` и запускает миграции Alembic при старте бэкенда. Он ждёт готовности обоих сервисов, проверяет выдачу токена и защищённый GET через внутреннюю сеть. Один и тот же готовый SHA не переключается, запросы выполняются по одному; устаревшие SHA пропускаются.
+
+### Настройка Raspberry Pi
+
+1. После мержа и успешного CI создайте root-owned checkout вне `/opt/apps`, где общий пользователь `deploy` может менять каталоги. Нужны Git, Docker Compose, systemd и `/usr/bin/python3.14`.
+
+   ```bash
+   directory=/srv/secret-santa-backend
+   sudo install -d -o root -g root -m 0750 "$directory"
+   sudo -H git clone --single-branch --branch main \
+     https://github.com/progbagger/secret-santa-backend.git "$directory"
+   printf '%s\n' '/compose.override.yaml' | sudo tee -a "$directory/.git/info/exclude" >/dev/null
+   ```
+
+   Для существующей установки проверьте и перенесите `.env` и `compose.override.yaml` из старого checkout как обычные файлы под `root` с правами `0600`. Сохраните проект `secret-santa-backend`, том `secret-santa-backend_postgres-data` и внешнюю для Compose сеть `secret-santa-services`; эта сеть уже используется ботом. Оба HTTP-сервиса должны иметь прежние алиасы в данной сети. PostgreSQL остаётся только в сети проекта. В production порты на хосте не публикуются; соответствующая часть override выглядит так:
+
+   ```yaml
+   services:
+     postgres:
+       ports: !reset []
+     backend:
+       ports: !reset []
+       networks:
+         default:
+         santa-services:
+           aliases: [santa-api]
+     token-issuer:
+       ports: !reset []
+       networks:
+         default:
+         santa-services:
+           aliases: [santa-token-issuer]
+   networks:
+     santa-services:
+       name: secret-santa-services
+       external: true
+   ```
+
+   Исполнитель использует доверенный `compose.yml` из защищённой `main` и root-owned override. Перед переходом сравните эффективную конфигурацию со старой установкой, в том числе секреты, том, алиасы и политику перезапуска. Не копируйте прежний `.git`.
+
+2. Создайте отдельную учётку без `sudo` и группы `docker`. Публичный ключ для этого workflow сохраните в `/etc/ssh/authorized_keys/deploy-secret-santa-backend` одной строкой `restrict <публичный ключ>` с владельцем `root` и правами `0644`.
+
+   ```bash
+   sudo groupadd --system deploy-secret-santa-backend
+   sudo useradd --system --gid deploy-secret-santa-backend --home-dir /var/lib/deploy-secret-santa-backend \
+     --no-create-home --shell /bin/sh --password '*' deploy-secret-santa-backend
+   sudo install -d -o root -g root -m 0755 /var/lib/deploy-secret-santa-backend /etc/ssh/authorized_keys
+   ```
+
+   Добавьте в `/etc/ssh/sshd_config.d/90-secret-santa-backend-deploy.conf`:
+
+   ```sshconfig
+   Match User deploy-secret-santa-backend
+       AuthenticationMethods publickey
+       AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+       ForceCommand /usr/bin/python3.14 -I /usr/local/libexec/secret-santa-backend-deploy.py request
+       DisableForwarding yes
+       PermitTTY no
+       PermitUserRC no
+   Match all
+   ```
+
+3. Из проверенного checkout установите исполнитель и юниты systemd. Эти файлы обновляет администратор отдельно от выкладки.
+
+   ```bash
+   directory=/srv/secret-santa-backend
+   sudo install -o root -g root -m 0644 "$directory/scripts/deploy.py" \
+     /usr/local/libexec/secret-santa-backend-deploy.py
+   sudo install -o root -g root -m 0644 \
+     "$directory/scripts/secret-santa-backend-deploy.socket" "$directory/scripts/secret-santa-backend-deploy@.service" \
+     /etc/systemd/system/
+   sudo systemd-analyze verify /etc/systemd/system/secret-santa-backend-deploy.socket \
+     /etc/systemd/system/secret-santa-backend-deploy@.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now secret-santa-backend-deploy.socket
+   sudo /usr/sbin/sshd -t && sudo systemctl reload ssh
+   ```
+
+### Включение выкладки в GitHub
+
+Создайте Environment `production`, разрешите только ветку `main`. Для автоматической выкладки оставьте **Required reviewers** пустым. Задайте переменные и секреты в этом Environment:
+
+| Имя | Где задать | Значение |
+| --- | --- | --- |
+| `PRODUCTION_HOST` | Переменные | SSH-адрес Raspberry Pi |
+| `PRODUCTION_SSH_PORT` | Переменные | SSH-порт, по умолчанию `22` |
+| `PRODUCTION_SSH_USER` | Переменные | `deploy-secret-santa-backend` |
+| `PRODUCTION_SSH_KEY` | Секреты | Приватный ключ новой учётки для этого workflow |
+| `PRODUCTION_SSH_KNOWN_HOSTS` | Секреты | Строка `known_hosts`, сверенная с ключом Raspberry Pi по доверенному каналу; для нестандартного порта имя имеет вид `[адрес]:порт` |
+
+Когда сервер и Environment готовы, проверьте, что SSH-вход новым ключом без команды отклоняется и у учётки нет доступа к записи в Docker-сокет (`sudo -u deploy-secret-santa-backend test ! -w /var/run/docker.sock`). Для включения обоих режимов задайте `PRODUCTION_DEPLOY_ENABLED=true` **в переменных репозитория**, затем запустите **Actions → Деплой в production → Run workflow → main**. Проверьте SHA, оба статуса `healthy`, сохранение тома PostgreSQL и доступ из сети бота. Если нужно отключить будущие запуски через Actions, удалите флаг или установите `false`.
+
+Если сборка не удалась, прежние сервисы продолжают работать. При ошибке миграции или запуска бэкенд может остаться недоступным до устранения причины и повторной выкладки. Деплой не откатывает схему и не пересоздаёт том. Этап ошибки виден в Actions, сообщения на хосте — в `journalctl -u 'secret-santa-backend-deploy@*.service'`.

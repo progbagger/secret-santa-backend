@@ -1,0 +1,93 @@
+name: Деплой в production
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check_deploy:
+    if: github.event_name == 'workflow_run' && vars.PRODUCTION_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      deploy_sha: ${{ steps.eligibility.outputs.deploy_sha }}
+      should_deploy: ${{ steps.eligibility.outputs.should_deploy }}
+    steps:
+      - name: Проверить CI и изменения PR
+        id: eligibility
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+            core.setOutput("should_deploy", "false");
+
+            if (run.conclusion !== "success" || run.event !== "push" ||
+                run.head_branch !== "main" || run.head_repository?.full_name !== `${owner}/${repo}`) {
+              core.notice("Автодеплой запускается только после успешного CI на push в main этого репозитория.");
+              return;
+            }
+
+            const pulls = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+              owner, repo, commit_sha: run.head_sha, per_page: 100,
+            });
+            const pull = pulls.find(candidate =>
+              candidate.merged_at && candidate.base.ref === "main" &&
+              candidate.merge_commit_sha === run.head_sha
+            );
+            if (!pull) {
+              core.notice("Проверенный SHA не является результатом мержа PR в main.");
+              return;
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number: pull.number, per_page: 100,
+            });
+            const buildFiles = new Set(["Dockerfile", ".dockerignore", "compose.yml", "alembic.ini",
+                                        "pyproject.toml", "uv.lock"]);
+            const deployPath = path => path.startsWith("src/") || path.startsWith("alembic/") || buildFiles.has(path);
+            if (!files.some(file => deployPath(file.filename) || deployPath(file.previous_filename ?? ""))) {
+              core.notice(`В PR #${pull.number} нет изменений, влияющих на запуск бэкенда.`);
+              return;
+            }
+
+            core.setOutput("deploy_sha", run.head_sha);
+            core.setOutput("should_deploy", "true");
+            core.notice(`Автодеплой PR #${pull.number}: ${run.head_sha}`);
+
+  deploy:
+    if: >-
+      !cancelled() && vars.PRODUCTION_DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && github.actor_id == github.repository_owner_id &&
+        github.triggering_actor == github.repository_owner) ||
+       (github.event_name == 'workflow_run' && needs.check_deploy.result == 'success' &&
+        needs.check_deploy.outputs.should_deploy == 'true'))
+    needs: check_deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    concurrency:
+      group: production
+      queue: max
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Развернуть проверенный SHA по SSH
+        env:
+          DEPLOY_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || needs.check_deploy.outputs.deploy_sha }}
+          SSH_HOST: ${{ vars.PRODUCTION_HOST }}
+          SSH_PORT: ${{ vars.PRODUCTION_SSH_PORT }}
+          SSH_USER: ${{ vars.PRODUCTION_SSH_USER }}
+          SSH_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+        run: bash scripts/ssh-deploy.sh

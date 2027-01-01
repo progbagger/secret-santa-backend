@@ -15,6 +15,10 @@ class ParticipantUserNotFoundError(Exception):
     """The requested participant is not a registered user."""
 
 
+class GameParticipationNotFoundError(Exception):
+    """The game is outside the acting user's roster."""
+
+
 class InvalidGameScheduleError(Exception):
     """The game ends at or before it starts."""
 
@@ -131,6 +135,18 @@ async def add_participant(*, organizer_user_id: int, game_id: UUID, user_id: int
 async def remove_participant(*, organizer_user_id: int, game_id: UUID, user_id: int) -> None:
     async with transaction():
         await _require_open_registration(organizer_user_id=organizer_user_id, game_id=game_id)
+
+        await games.remove_participant(game_id=game_id, user_id=user_id)
+
+
+async def leave_participation(*, user_id: int, game_id: UUID) -> None:
+    async with transaction():
+        state = await games.lock_game_state(game_id)
+        # Read membership after acquiring the lock: it may have changed while waiting.
+        if state is None or not await games.has_participant(game_id=game_id, user_id=user_id):
+            raise GameParticipationNotFoundError
+        if state == GameState.DRAWN:
+            raise GameStateConflictError
 
         await games.remove_participant(game_id=game_id, user_id=user_id)
 

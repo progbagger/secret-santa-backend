@@ -213,6 +213,30 @@ def create_participation_router() -> APIRouter:
         cards = await games.list_user_participations(user_id)
         return [ParticipationCardResponse.model_validate(card) for card in cards]
 
+    @router.delete(
+        "/participations/{game_id}",
+        operation_id="leave_game_participation",
+        status_code=status.HTTP_204_NO_CONTENT,
+        responses={
+            status.HTTP_404_NOT_FOUND: {
+                "model": GameNotFoundResponse,
+                "description": "Игра отсутствует или пользователь не состоит в ней",
+            },
+            status.HTTP_409_CONFLICT: {
+                "model": GameConflictResponse,
+                "description": "Жеребьёвка уже проведена",
+            },
+        },
+    )
+    async def leave_game_participation(*, user_id: ParticipantId, game_id: UUID) -> Response:
+        """Выйти из состава игры до жеребьёвки при открытом или закрытом наборе.
+
+        Доверенный клиент определяет user_id по аутентифицированному событию своей платформы.
+        Выход меняет только членство; игра, роль организатора и история приглашений сохраняются.
+        """
+        await games.leave_participation(user_id=user_id, game_id=game_id)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
     return router
 
 

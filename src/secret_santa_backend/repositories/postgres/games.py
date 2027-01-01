@@ -120,6 +120,19 @@ async def lock_game_key(*, organizer_user_id: int, game_id: UUID) -> bool:
     return (await get().execute(statement)).scalar_one_or_none() is not None
 
 
+async def lock_game_state(game_id: UUID) -> GameState | None:
+    statement = select(santa_games.c.state).where(santa_games.c.id == game_id).with_for_update()
+    state = (await get().execute(statement)).scalar_one_or_none()
+    return GameState(state) if state is not None else None
+
+
+async def has_participant(*, game_id: UUID, user_id: int) -> bool:
+    statement = select(santa_game_participants.c.user_id).where(
+        santa_game_participants.c.game_id == game_id, santa_game_participants.c.user_id == user_id
+    )
+    return (await get().execute(statement)).scalar_one_or_none() is not None
+
+
 async def list_participants(game_id: UUID) -> list[int]:
     statement = (
         select(santa_game_participants.c.user_id)

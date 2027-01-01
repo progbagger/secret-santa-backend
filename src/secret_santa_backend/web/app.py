@@ -20,6 +20,7 @@ from secret_santa_backend.services.draw import (
 )
 from secret_santa_backend.services.games import (
     GameNotFoundError,
+    GameParticipationNotFoundError,
     GameStateConflictError,
     InvalidGameScheduleError,
     ParticipantUserNotFoundError,
@@ -119,7 +120,10 @@ def create_app(*, draw_randbelow: Callable[[int], int] | None = None) -> FastAPI
         return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": "Game draw failed"})
 
     @app.exception_handler(DrawResultNotFoundError)
-    async def draw_result_not_found(_: Request, __: DrawResultNotFoundError) -> JSONResponse:
+    @app.exception_handler(GameParticipationNotFoundError)
+    async def game_or_participant_not_found(
+        _: Request, __: DrawResultNotFoundError | GameParticipationNotFoundError
+    ) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Game or participant not found"})
 
     @app.exception_handler(DrawNotCompletedError)

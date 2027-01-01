@@ -201,6 +201,66 @@ async def test_removed_participant_no_longer_sees_the_game_despite_accepted_invi
     assert_that(await response.json(), empty())
 
 
+@pytest.mark.parametrize("registration_closed", [False, True], ids=["open", "closed"])
+async def test_invited_participant_can_leave_without_restoring_the_invitation(
+    *, client: aiohttp.ClientSession, game: Game, invitation: tuple[int, str], registration_closed: bool
+) -> None:
+    # arrange
+    user_id, invitation_id = invitation
+    accept_path = f"/api/v1/users/{user_id}/invitations/{invitation_id}/accept"
+    accepted = await client.post(accept_path)
+    assert accepted.status == 200
+    await _add_participant(client, game=game, user_id=game.organizer_id)
+    if registration_closed:
+        assert (await client.post(f"{game.path}/registration/close")).status == 200
+
+    # act
+    leave_path = f"{_participations_path(user_id)}/{game.id}"
+    left = await client.delete(leave_path)
+    retried = await client.delete(leave_path)
+    accepted_again = await client.post(accept_path)
+
+    # assert
+    assert left.status == 204
+    assert retried.status == 404
+    assert_that(await retried.json(), equal_to({"detail": "Game or participant not found"}))
+    assert accepted_again.status == 200
+    assert_that(await accepted_again.json(), equal_to(await accepted.json()))
+    participations = await client.get(_participations_path(user_id))
+    assert participations.status == 200
+    assert_that(await participations.json(), empty())
+    roster = await client.get(f"{game.path}/participants")
+    assert roster.status == 200
+    assert_that(await roster.json(), equal_to([{"user_id": game.organizer_id}]))
+    assert (await client.get(f"/api/v1/users/{user_id}/games/{game.id}/draw-result")).status == 404
+
+
+@pytest.mark.parametrize("registration_closed", [False, True], ids=["open", "closed"])
+async def test_organizer_who_leaves_can_still_manage_the_game(
+    *, client: aiohttp.ClientSession, game: Game, registration_closed: bool
+) -> None:
+    # arrange
+    await _add_participant(client, game=game, user_id=game.organizer_id)
+    if registration_closed:
+        assert (await client.post(f"{game.path}/registration/close")).status == 200
+
+    # act
+    left = await client.delete(f"{_participations_path(game.organizer_id)}/{game.id}")
+    next_action = "reopen" if registration_closed else "close"
+    updated = await client.post(f"{game.path}/registration/{next_action}")
+
+    # assert
+    assert left.status == 204
+    assert updated.status == 200
+    assert (await updated.json())["id"] == str(game.id)
+    roster = await client.get(f"{game.path}/participants")
+    assert roster.status == 200
+    assert_that(await roster.json(), empty())
+    participations = await client.get(_participations_path(game.organizer_id))
+    assert participations.status == 200
+    assert_that(await participations.json(), empty())
+
+
 async def test_participations_sort_by_game_creation_time_then_uuid(
     client: aiohttp.ClientSession, connection: asyncpg.Connection
 ) -> None:
@@ -234,13 +294,19 @@ async def test_participations_sort_by_game_creation_time_then_uuid(
     )
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
 @pytest.mark.parametrize("headers", [{}, {"Authorization": f"Bearer {'x' * 43}"}], ids=["missing", "invalid"])
 async def test_participations_require_a_valid_service_token(
-    running_backend: BackendEnvironment, headers: dict[str, str]
+    running_backend: BackendEnvironment, headers: dict[str, str], method: str
 ) -> None:
+    # arrange
+    path = _participations_path(1)
+    if method == "DELETE":
+        path = f"{path}/{uuid4()}"
+
     # act
     async with aiohttp.ClientSession(base_url=running_backend.api_url) as anonymous:
-        response = await anonymous.get(_participations_path(1), headers=headers)
+        response = await anonymous.request(method, path, headers=headers)
         payload = await response.json()
 
     # assert
@@ -267,3 +333,16 @@ async def test_openapi_documents_participation_cards_and_service_auth(client: ai
     card_schema = schema["components"]["schemas"]["ParticipationCardResponse"]
     assert_that(set(card_schema["required"]), equal_to({"game_id", "game_name", "state"}))
     assert_that(set(card_schema["properties"]), equal_to({"game_id", "game_name", "state"}))
+
+
+async def test_openapi_documents_leaving_participation(client: aiohttp.ClientSession) -> None:
+    # act
+    response = await client.get("/openapi.json")
+
+    # assert
+    assert response.status == 200
+    schema = await response.json()
+    operation = schema["paths"]["/api/v1/users/{user_id}/participations/{game_id}"]["delete"]
+    assert operation["operationId"] == "leave_game_participation"
+    assert_that(operation["security"], equal_to([{"ServiceBearer": []}]))
+    assert {"204", "401", "404", "409", "422", "503"} <= operation["responses"].keys()

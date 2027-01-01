@@ -241,6 +241,60 @@ async def test_draw_serializes_with_reopening_registration(
     assert_that(await (await client.get(game.path)).json(), equal_to(await first.result().json()))
 
 
+@pytest.mark.parametrize("draw_first", [True, False], ids=["draw-first", "leave-first"])
+async def test_draw_and_participant_exit_use_the_same_roster_lock(
+    *,
+    client: aiohttp.ClientSession,
+    connection: asyncpg.Connection,
+    game: Game,
+    closed_roster: list[int],
+    draw_first: bool,
+) -> None:
+    # arrange
+    departing_user, *remaining = closed_roster
+    draw_request = ("POST", f"{game.path}/draw")
+    leave_request = ("DELETE", f"/api/v1/users/{departing_user}/participations/{game.id}")
+    first_request, second_request = (draw_request, leave_request) if draw_first else (leave_request, draw_request)
+
+    # act
+    async with asyncio.TaskGroup() as requests, connection.transaction():
+        await connection.fetchval("SELECT id FROM santa_games WHERE id = $1 FOR NO KEY UPDATE", game.id)
+        first = requests.create_task(client.request(*first_request))
+        await wait_for_lock_waiters(connection, 1)
+        second = requests.create_task(client.request(*second_request))
+        await wait_for_lock_waiters(connection, 2)
+
+    # assert
+    draw_task, leave_task = (first, second) if draw_first else (second, first)
+    draw_response, leave_response = draw_task.result(), leave_task.result()
+    assert draw_response.status == 200
+    assert leave_response.status == (409 if draw_first else 204)
+    expected_roster = closed_roster if draw_first else remaining
+    _assert_valid_assignments(await _assignments(connection=connection, game=game), expected_roster)
+    roster = await client.get(f"{game.path}/participants")
+    assert roster.status == 200
+    assert_that(await roster.json(), equal_to([{"user_id": member} for member in expected_roster]))
+    draw_result = await client.get(f"/api/v1/users/{departing_user}/games/{game.id}/draw-result")
+    assert draw_result.status == (200 if draw_first else 404)
+
+
+async def test_leaving_does_not_disclose_a_drawn_game_to_non_participants(
+    *, client: aiohttp.ClientSession, game: Game, closed_roster: list[int]
+) -> None:
+    # arrange
+    assert (await client.post(f"{game.path}/draw")).status == 200
+    outsider = await _register_user(client)
+
+    # act
+    foreign = await client.delete(f"/api/v1/users/{outsider}/participations/{game.id}")
+    missing = await client.delete(f"/api/v1/users/{closed_roster[0]}/participations/{uuid4()}")
+
+    # assert
+    assert foreign.status == missing.status == 404
+    assert_that(await foreign.json(), equal_to({"detail": "Game or participant not found"}))
+    assert_that(await missing.json(), equal_to(await foreign.json()))
+
+
 @pytest.mark.parametrize("failed_step", ["assignments", "state"])
 async def test_draw_rolls_back_after_database_failure(
     *,
